@@ -112,6 +112,9 @@ fn find_game_dir() -> Vec<u16> {
             cands.push(d);
         }
     };
+    if let Some(d) = env_dir("LARP_GAME_DIR") {
+        add(d);
+    }
     let own = own_base();
     for f in [win::GET_MODULE_FILE_NAME_W.get(), SYS_GET_MODULE_FILE_NAME_W.get()] {
         for m in [crate::hooks::game_base(), 0, own] {
@@ -156,6 +159,28 @@ fn find_game_dir() -> Vec<u16> {
     }
     crate::log::line(format_args!("game folder: none of {} candidates holds truekeys.ini or its icons", cands.len()));
     cands.into_iter().next().unwrap_or_default()
+}
+
+fn env_dir(name: &str) -> Option<Vec<u16>> {
+    let f = GET_ENVIRONMENT_VARIABLE_W.get();
+    if f == 0 {
+        return None;
+    }
+    let mut key: Vec<u16> = name.encode_utf16().collect();
+    key.push(0);
+    let mut buf = [0u16; 520];
+    // SAFETY: GetEnvironmentVariableW returns char count excluding NUL on success, or 0 if unset.
+    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(*const u16, *mut u16, u32) -> u32>(f)(key.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let mut v = buf[..n].to_vec();
+    if let Some(&last) = v.last() {
+        if last != b'\\' as u16 && last != b'/' as u16 {
+            v.push(b'\\' as u16);
+        }
+    }
+    Some(v)
 }
 
 trait WideEq {
