@@ -112,8 +112,14 @@ fn find_game_dir() -> Vec<u16> {
             cands.push(d);
         }
     };
-    if let Some(d) = env_dir("LARP_GAME_DIR") {
-        add(d);
+    #[cfg(feature = "larp-game-dir")]
+    if let Some(d) = larp_game_dir() {
+        // A recorded path by itself is not an installation. Never make
+        // an empty or stale directory the first fallback for new files.
+        let attr = win::GET_FILE_ATTRIBUTES_EX_W.get();
+        if exists(attr, &d, "truekeys.ini") || exists(attr, &d, "input_icons_truekeys.gfx") {
+            add(d);
+        }
     }
     let own = own_base();
     for f in [win::GET_MODULE_FILE_NAME_W.get(), SYS_GET_MODULE_FILE_NAME_W.get()] {
@@ -161,26 +167,50 @@ fn find_game_dir() -> Vec<u16> {
     cands.into_iter().next().unwrap_or_default()
 }
 
-fn env_dir(name: &str) -> Option<Vec<u16>> {
-    let f = GET_ENVIRONMENT_VARIABLE_W.get();
-    if f == 0 {
-        return None;
-    }
-    let mut key: Vec<u16> = name.encode_utf16().collect();
-    key.push(0);
-    let mut buf = [0u16; 520];
-    // SAFETY: GetEnvironmentVariableW returns char count excluding NUL on success, or 0 if unset.
-    let n = unsafe { core::mem::transmute::<usize, extern "system" fn(*const u16, *mut u16, u32) -> u32>(f)(key.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 || n >= buf.len() {
-        return None;
-    }
-    let mut v = buf[..n].to_vec();
-    if let Some(&last) = v.last() {
-        if last != b'\\' as u16 && last != b'/' as u16 {
-            v.push(b'\\' as u16);
+/// LMB 0.9.0 direct launch uses the explicit folder, then a UTF-8
+/// record beside the executable. Leave ambiguous paths to ordinary discovery.
+#[cfg(feature = "larp-game-dir")]
+fn larp_game_dir() -> Option<Vec<u16>> {
+    let exe = module_dir(SYS_GET_MODULE_FILE_NAME_W.get(), 0);
+    larp_folder(env_var("LARP_GAME_DIR"), |name| {
+        if exe.is_empty() || !exists(win::GET_FILE_ATTRIBUTES_EX_W.get(), &exe, name) {
+            return None;
         }
+        Some(read_file(&WidePath::join(&[&exe], name), 128 * 1024).unwrap_or_default())
+    })
+}
+
+#[cfg(any(feature = "larp-game-dir", test))]
+fn larp_folder(env: Option<Vec<u16>>, mut record: impl FnMut(&str) -> Option<Vec<u8>>) -> Option<Vec<u16>> {
+    let mut dir = match env.filter(|s| !s.is_empty()) {
+        Some(dir) => dir,
+        None => {
+            let bytes = record("larp-game-dir.txt").or_else(|| record("native-vi-game-dir.txt"))?;
+            core::str::from_utf8(&bytes).ok()?.trim_end_matches(['\r', '\n']).encode_utf16().collect()
+        }
+    };
+    let sep = |u| u == b'\\' as u16 || u == b'/' as u16;
+    if dir.len() < 3 || !u8::try_from(dir[0]).ok()?.is_ascii_alphabetic()
+        || dir[1] != b':' as u16 || !sep(dir[2]) || dir.contains(&0) {
+        return None;
     }
-    Some(v)
+    if !sep(*dir.last()?) { dir.push(b'\\' as u16); }
+    Some(dir)
+}
+
+#[cfg(test)]
+#[test]
+fn lmb_paths_require_an_absolute_drive_and_follow_host_precedence() {
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+    assert_eq!(larp_folder(Some(wide(r"D:\Games")), |_| panic!()), Some(wide("D:\\Games\\")));
+    assert_eq!(larp_folder(None, |name| {
+        assert_eq!(name, "larp-game-dir.txt");
+        Some("E:\\游戏\r\n".as_bytes().to_vec())
+    }), Some(wide("E:\\游戏\\")));
+    assert_eq!(larp_folder(None, |name| (name == "native-vi-game-dir.txt").then(|| b"E:/Data/".to_vec())), Some(wide("E:/Data/")));
+    for bad in [b"".as_slice(), b"relative", b"C:relative", b"C:/game\0wrong", b"C:/game\xff"] {
+        assert!(larp_folder(None, |_| Some(bad.to_vec())).is_none());
+    }
 }
 
 trait WideEq {
